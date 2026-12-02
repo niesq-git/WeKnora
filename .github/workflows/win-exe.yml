@@ -1,0 +1,185 @@
+name: Build Windows EXE
+
+# 只编 Windows 产物，成功即挂到 Release，便于直接下载
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/win-exe.yml"
+
+permissions:
+  contents: write
+
+env:
+  GO_VERSION: "1.26"
+  NODE_VERSION: "22"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  RELEASE_TAG: "v0.9.1-win"
+
+jobs:
+  # ── A. Lite 单二进制（最稳，几乎必然成功）──
+  build-lite:
+    runs-on: windows-latest
+    env:
+      CGO_ENABLED: 1
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Reset Go module cache
+        shell: bash
+        run: go clean -modcache || rm -rf "$(go env GOMODCACHE)"
+
+      - name: Build frontend
+        shell: bash
+        run: |
+          cd frontend
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Build Lite binary
+        shell: bash
+        run: |
+          export EDITION=lite
+          export GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn
+          export CGO_CFLAGS="-Wno-deprecated-declarations"
+          eval "$(./scripts/get_version.sh env)"
+          LDFLAGS="-w -s $(./scripts/get_version.sh ldflags)"
+          go build -tags "sqlite_fts5" -ldflags="${LDFLAGS}" -o WeKnora-lite.exe ./cmd/server
+          ls -la WeKnora-lite.exe
+
+      - name: Package Lite
+        shell: bash
+        run: |
+          mkdir -p pkg/web
+          cp WeKnora-lite.exe pkg/
+          cp -r frontend/dist/* pkg/web/ 2>/dev/null || true
+          cp .env.lite.example pkg/ || true
+          cp docs/LITE.md pkg/README.md || true
+          [ -d config ] && cp -r config pkg/config || true
+          [ -d migrations/sqlite ] && mkdir -p pkg/migrations/sqlite && cp -r migrations/sqlite/* pkg/migrations/sqlite/ || true
+          powershell -NoProfile -Command "Compress-Archive -Path pkg/* -DestinationPath WeKnora-lite_v0.9.1_windows_amd64.zip -Force"
+          ls -la *.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: weknora-lite-windows
+          path: WeKnora-lite_v0.9.1_windows_amd64.zip
+          retention-days: 7
+
+  # ── B. 桌面版（Wails，带安装包，失败不影响 A）──
+  build-desktop:
+    runs-on: windows-latest
+    env:
+      CGO_ENABLED: 1
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Wails CLI
+        shell: bash
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@latest
+
+      - name: Install NSIS
+        shell: bash
+        run: choco install nsis -y --no-progress || true
+
+      - name: Reset Go module cache
+        shell: bash
+        run: go clean -modcache || rm -rf "$(go env GOMODCACHE)"
+
+      - name: Build desktop app
+        shell: bash
+        run: |
+          set -x
+          export PATH="$PATH:$(go env GOPATH)/bin:/c/Program Files (x86)/NSIS"
+          export EDITION=lite
+          export GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn
+          export CGO_CFLAGS="-Wno-deprecated-declarations"
+          eval "$(./scripts/get_version.sh env)"
+          LDFLAGS="$(./scripts/get_version.sh ldflags) -X 'google.golang.org/protobuf/reflect/protoregistry.conflictPolicy=warn'"
+          bash ./scripts/check-license-bundle.sh || true
+          cd cmd/desktop
+          # 先不带 -nsis 编出 exe（保证一定拿得到可执行文件）
+          wails build -clean -tags "sqlite_fts5" -platform "windows/amd64" -ldflags="${LDFLAGS}" -o "WeKnora Lite" 2>&1 | tee wails.log
+          RC=${PIPESTATUS[0]}
+          echo "wails exit=$RC"
+          ls -la build/bin/ || true
+          # 再单独尝试生成 NSIS 安装包，失败不影响 exe
+          wails build -nsis -skipbindings -tags "sqlite_fts5" -platform "windows/amd64" -ldflags="${LDFLAGS}" -o "WeKnora Lite" 2>&1 | tee -a wails.log || echo "NSIS step failed (non-fatal)"
+          ls -la build/bin/ || true
+          if [ "${RC}" != "0" ]; then
+            echo "::error::wails build failed: $(grep -iE 'error|failed|cannot|not found' wails.log | tail -5 | tr '\n' ' | ')"
+            exit 1
+          fi
+
+      - name: Collect exe
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p out
+          cp "cmd/desktop/build/bin/WeKnora Lite.exe" "out/WeKnora-Lite_desktop_v0.9.1_windows_amd64.exe" 2>/dev/null || true
+          cp "cmd/desktop/build/bin/WeKnora Lite-amd64-installer.exe" "out/WeKnora-Lite-App_v0.9.1_windows_amd64_setup.exe" 2>/dev/null || true
+          cp cmd/desktop/wails.log out/wails-build.log 2>/dev/null || true
+          ls -la out/ || true
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: weknora-desktop-windows
+          path: out/*
+          retention-days: 7
+          if-no-files-found: warn
+
+  # ── C. 挂到 Release，生成公开下载地址 ──
+  publish:
+    needs: [build-lite, build-desktop]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - run: ls -la dist/
+
+      - name: Create / update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          cat > notes.md <<'NOTES'
+          WeKnora Lite Windows 构建产物（自编译，非官方发布）
+
+          | 文件 | 说明 |
+          |---|---|
+          | `WeKnora-Lite-App_v0.9.1_windows_amd64_setup.exe` | 桌面版安装包（推荐） |
+          | `WeKnora-Lite_desktop_v0.9.1_windows_amd64.exe` | 桌面版绿色版，免安装 |
+          | `WeKnora-lite_v0.9.1_windows_amd64.zip` | 单二进制版，解开双击 exe，浏览器访问 8080 |
+          NOTES
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "WeKnora Lite Windows ($TAG)" --notes-file notes.md
+          find dist -type f \( -name '*.exe' -o -name '*.zip' \) -print0 | xargs -0 -r gh release upload "$TAG" --clobber
+          gh release view "$TAG" --json assets --jq '.assets[].name + "  " + .assets[].size' 2>/dev/null || true
+          echo "=== 下载地址 ==="
+          gh release view "$TAG" --json assets --jq '.assets[] | .name + " -> " + .url' || true
